@@ -20,7 +20,7 @@ __id__ = "local_chat_forward"
 __name__ = "Автопересылка"
 __description__ = "Несколько независимых маршрутов новых входящих сообщений. Локально, без внешних сервисов."
 __author__ = "Denis / ChatGPT"
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __min_version__ = "13.1.1"
 __sdk_version__ = ">=1.4.0"
 __category__ = ["chats", "tools"]
@@ -315,6 +315,23 @@ class _RouteWorker:
         detail = status if status and status not in ("Выключено", "Запуск", "Ожидает настройки") else None
         return Text(text="Выключено", subtext=detail)
 
+    def default_name(self):
+        try:
+            position = list(self.plugin._workers).index(self.route_id) + 1
+        except ValueError:
+            position = 1
+        return "Маршрут " + str(position)
+
+    def display_name(self):
+        return str(self.get_setting("route_name", "") or "").strip()[:60] or self.default_name()
+
+    def _rename(self, value):
+        if not self._active:
+            return
+        # UI-only update: never change route, enabled flag or queue.
+        name = " ".join(str(value or "").split())[:60]
+        self.set_setting("route_name", name or self.default_name(), reload_settings=True)
+
     def create_settings(self):
         if not self._active:
             return [Text(text="Маршрут удалён")]
@@ -335,6 +352,8 @@ class _RouteWorker:
         except Exception:
             pass
         return [
+            Input(key=self._key("route_name"), text="Название маршрута", default=self.default_name(),
+                  icon="msg_edit", on_change=self._rename),
             Header(text="Маршрут пересылки"),
             Text(text="Аккаунт-отправитель", subtext=owner_label, on_click=self._pick_account),
             Text(text="Источник", subtext=source_label, on_click=lambda view: self._pick_peer(view, False)),
@@ -638,7 +657,7 @@ class LocalChatForward(BasePlugin):
         settings = [Header(text="Маршруты пересылки")]
         for index, worker in enumerate(getattr(self, "_workers", {}).values(), 1):
             enabled = bool(worker.get_setting("enabled", False)) and bool(self._observed)
-            settings.append(Text(text=("● " if enabled else "○ ") + "Маршрут " + str(index),
+            settings.append(Text(text=("● " if enabled else "○ ") + worker.display_name(),
                                  subtext=worker.summary(), accent=enabled,
                                  create_sub_fragment=worker.create_settings))
         settings.append(Text(text="+ Добавить маршрут", accent=True, on_click=self._add_route))

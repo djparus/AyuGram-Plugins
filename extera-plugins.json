@@ -7,7 +7,7 @@
       "name": "Автопересылка",
       "description": "Несколько независимых маршрутов новых входящих сообщений. Локально, без внешних сервисов.",
       "author": "Denis / ChatGPT",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "app_version": ">=13.1.1",
       "sdk_version": ">=1.4.0",
       "category": [
@@ -15,9 +15,9 @@
         "tools"
       ],
       "file": "local_chat_forward.plugin",
-      "sha256": "c13d5f95464819611ba1c89c0c7d1a447a41e52b98bd7ebe2cdb2dd5dcd16fa3",
-      "size": 30100,
-      "updated_at": "2026-12-29T13:18:23Z"
+      "sha256": "ea51b9458290911327d31d1c3c58ac83e1fa4c299b235331f1fa29c4429cdd29",
+      "size": 30906,
+      "updated_at": "2026-12-29T13:27:07Z"
     }
   ]
 }
