@@ -1,0 +1,645 @@
+# Local Chat Forward for AyuGram / exteraGram.
+# No external services, credentials, network libraries, or message-content logs.
+import hashlib
+import json
+import re
+import time
+import uuid
+from collections import OrderedDict, deque
+
+from android_utils import run_on_ui_thread, log
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from java import dynamic_proxy
+from java.lang import Integer, Long
+from org.telegram.messenger import DialogObject, MessagesController, NotificationCenter, UserConfig
+from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
+from ui.bulletin import BulletinHelper
+from ui.settings import Header, Switch, Text, Selector, Input
+
+__id__ = "local_chat_forward"
+__name__ = "Автопересылка"
+__description__ = "Несколько независимых маршрутов новых входящих сообщений. Локально, без внешних сервисов."
+__author__ = "Denis / ChatGPT"
+__version__ = "0.2.0"
+__min_version__ = "13.1.1"
+__sdk_version__ = ">=1.4.0"
+__category__ = ["chats", "tools"]
+
+SERVICE_IDS = {777000, 42777}
+# Additional heuristic; cannot guarantee detection of every confidential code.
+CODE_WORDS = re.compile(r"код\s*(?:входа|подтверждения|авторизации|доступа)|"
+                        r"одноразов\w*\s*(?:код|парол)|login\s*code|"
+                        r"verification\s*code|one[- ]time\s*(?:code|password)|\bOTP\b",
+                        re.I)
+
+def number(value):
+    if hasattr(value, "longValue"):
+        return int(value.longValue())
+    return int(value)
+
+def truth(value):
+    if hasattr(value, "booleanValue"):
+        return bool(value.booleanValue())
+    return bool(value)
+
+def valid_dialog(peer):
+    return peer != 0 and not bool(DialogObject.isEncryptedDialog(peer))
+
+def stable_random(owner, source, target, mid):
+    raw = hashlib.sha256(f"local_chat_forward:1:{owner}:{source}:{target}:{mid}".encode()).digest()
+    return int.from_bytes(raw[:8], "big", signed=True) or 1
+
+# Chaquopy requires the direct dynamic_proxy expression as the first base.
+class _IncomingObserver(dynamic_proxy(NotificationCenter.NotificationCenterDelegate)):
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+
+    def didReceivedNotification(self, id, account, args):
+        if id == NotificationCenter.didReceiveNewMessages:
+            self.plugin.receive(account, args)
+
+class _RequestCallback(dynamic_proxy(RequestDelegate)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def run(self, response, error):
+        self.callback(response, error)
+
+class _RouteWorker:
+    def __init__(self, plugin, route_id):
+        self.plugin = plugin
+        self.route_id = route_id
+        self._active = True
+        self._epoch = 0
+        self._pending = deque()
+        self._seen = OrderedDict()
+        self._inflight = False
+        self._scheduled = False
+        self._armed_since = int(time.time())
+        self._status = "Запуск" if self.get_setting("enabled", False) else "Выключено"
+        self._observed = plugin._observed
+
+    def _key(self, name):
+        # The original route retains the settings from earlier versions.
+        return name if self.route_id == "legacy" else "route_" + self.route_id + "_" + name
+
+    def get_setting(self, name, default=None):
+        return self.plugin.get_setting(self._key(name), default)
+
+    def set_setting(self, name, value, **kwargs):
+        return self.plugin.set_setting(self._key(name), value, **kwargs)
+
+    def close(self):
+        self._active = False
+        self._epoch += 1
+        self._pending.clear()
+
+    def _route(self):
+        try:
+            r = json.loads(self.get_setting("route", "{}"))
+            return (int(r.get("owner", 0)), int(r.get("source", 0)), int(r.get("target", 0)))
+        except Exception:
+            return (0, 0, 0)
+
+    @staticmethod
+    def _owner(account):
+        user = UserConfig.getInstance(account).getCurrentUser()
+        return int(user.id) if user is not None else 0
+
+    def _valid_route(self, r):
+        owner, source, target = r
+        return (owner > 0 and valid_dialog(source) and target > 0
+                and source not in SERVICE_IDS and target not in SERVICE_IDS
+                and source != target and source != owner and target != owner)
+
+    def _reset_queue(self):
+        self._epoch += 1
+        self._pending.clear()
+        self._seen.clear()
+        self._inflight = False
+        self._scheduled = False
+        self._armed_since = int(time.time())
+
+    def _save_route(self, owner, source, target):
+        self._reset_queue()
+        self._status = "Маршрут изменён; пересылка выключена"
+        self.set_setting("enabled", False)
+        self.set_setting("route", json.dumps({"owner": owner, "source": source, "target": target}),
+                         reload_settings=True)
+
+    def _mode(self):
+        try:
+            return 1 if int(self.get_setting("delivery_mode", 0)) == 1 else 0
+        except Exception:
+            return 0
+
+    def _custom_text(self):
+        return str(self.get_setting("custom_text", "Новое сообщение") or "").strip()
+
+    def _valid_custom_text(self):
+        text = self._custom_text()
+        return bool(text) and len(text.encode("utf-16-le")) // 2 <= 4096
+
+    def _on_mode(self, value):
+        self._reset_queue()
+        self._status = "Режим изменён; пересылка выключена"
+        self.set_setting("enabled", False)
+        self.set_setting("delivery_mode", 1 if number(value) == 1 else 0, reload_settings=True)
+
+    def _on_custom_text(self, value):
+        self._reset_queue()
+        self._status = "Текст изменён; пересылка выключена"
+        self.set_setting("enabled", False)
+        self.set_setting("custom_text", str(value or ""), reload_settings=True)
+
+    def _on_enabled(self, value):
+        if not self._active:
+            return
+        self._reset_queue()
+        if value and not self._valid_route(self._route()):
+            self._status = "Сначала укажите источник и получателя"
+            self.set_setting("enabled", False, reload_settings=True)
+            BulletinHelper.show_error(self._status)
+            return
+        conflict = self.plugin._conflict(self.route_id, self._route()) if value else ""
+        if conflict:
+            self._status = conflict
+            self.set_setting("enabled", False, reload_settings=True)
+            BulletinHelper.show_error(self._status)
+            return
+        if value and self._mode() == 1 and not self._valid_custom_text():
+            self._status = "Введите текст (до 4096 символов)"
+            self.set_setting("enabled", False, reload_settings=True)
+            BulletinHelper.show_error(self._status)
+            return
+        if value and not self._observed:
+            self._status = "Нет доступа к событиям клиента"
+            self.set_setting("enabled", False, reload_settings=True)
+            BulletinHelper.show_error(self._status)
+            return
+        self._status = "Включено; ожидаю новые входящие" if value else "Выключено"
+        self.set_setting("enabled", bool(value), reload_settings=True)
+
+    @staticmethod
+    def _user_label(user):
+        name = " ".join(str(getattr(user, field, "") or "").strip()
+                        for field in ("first_name", "last_name")).strip()
+        username = str(getattr(user, "username", "") or "").strip()
+        return (name or "Пользователь") + ((" @" + username) if username else "") + " · " + str(user.id)
+
+    def _account_choices(self):
+        choices = []
+        for slot in range(int(UserConfig.MAX_ACCOUNT_COUNT)):
+            user = UserConfig.getInstance(slot).getCurrentUser()
+            if user is not None and number(user.id) > 0:
+                choices.append((slot, number(user.id), self._user_label(user)))
+        return choices
+
+    def _account_slot(self, owner):
+        for slot, uid, _ in self._account_choices():
+            if uid == owner:
+                return slot
+        return None
+
+    def _peer_label(self, mc, peer):
+        if peer > 0:
+            user = mc.getUser(Long(peer))
+            return self._user_label(user) if user is not None else str(peer)
+        chat = mc.getChat(Long(-peer))
+        return (str(chat.title or "Чат") + " · " + str(peer)) if chat is not None else str(peer)
+
+    def _peer_choices(self, account, owner, excluded, personal):
+        mc = MessagesController.getInstance(account)
+        dialogs = mc.getAllDialogs()
+        result = []
+        seen = set()
+        for i in range(dialogs.size()):
+            peer = number(dialogs.get(i).id)
+            if peer in seen or peer in SERVICE_IDS or peer in (owner, excluded) or not valid_dialog(peer):
+                continue
+            if personal and peer <= 0:
+                continue
+            if peer > 0:
+                user = mc.getUser(Long(peer))
+                if user is None or bool(getattr(user, "deleted", False)) or (personal and bool(user.bot)):
+                    continue
+            else:
+                chat = mc.getChat(Long(-peer))
+                if chat is None or bool(getattr(chat, "noforwards", False)):
+                    continue
+            seen.add(peer)
+            result.append((peer, self._peer_label(mc, peer)))
+        return result
+
+    def _selection_dialog(self, view, title, labels, select):
+        # Import only when the user opens a picker; direct Java proxy remains unchanged.
+        from ui.alert import AlertDialogBuilder
+        builder = AlertDialogBuilder(view.getContext())
+        builder.set_title(title)
+        def clicked(dialog, index):
+            try:
+                i = number(index)
+                if self._active and 0 <= i < len(labels):
+                    select(i)
+            except Exception as exc:
+                BulletinHelper.show_error("Ошибка выбора: " + type(exc).__name__)
+        builder.set_items(labels, clicked)
+        builder.set_negative_button("Отмена", None)
+        builder.show()
+
+    def _pick_account(self, view):
+        try:
+            choices = self._account_choices()
+            if not choices:
+                BulletinHelper.show_error("Нет активных аккаунтов")
+                return
+            epoch = self._epoch
+            def choose(index):
+                if epoch != self._epoch:
+                    return
+                slot, owner, _ = choices[index]
+                if self._owner(slot) != owner:
+                    BulletinHelper.show_error("Аккаунт изменился; откройте список заново")
+                    return
+                old_owner, source, target = self._route()
+                if owner != old_owner:
+                    source = target = 0
+                self._save_route(owner, source, target)
+            self._selection_dialog(view, "Аккаунт-отправитель", [c[2] for c in choices], choose)
+        except Exception as exc:
+            BulletinHelper.show_error("Ошибка списка аккаунтов: " + type(exc).__name__)
+
+    def _pick_peer(self, view, personal):
+        try:
+            owner, source, target = self._route()
+            slot = self._account_slot(owner)
+            if slot is None:
+                BulletinHelper.show_error("Сначала выберите аккаунт-отправитель")
+                return
+            if personal and not source:
+                BulletinHelper.show_error("Сначала выберите источник")
+                return
+            choices = self._peer_choices(slot, owner, source if personal else target, personal)
+            if not choices:
+                BulletinHelper.show_error("Нет подходящих диалогов. Откройте нужную переписку в этом аккаунте.")
+                return
+            epoch = self._epoch
+            def choose(index):
+                if epoch != self._epoch or self._owner(slot) != owner or self._route() != (owner, source, target):
+                    BulletinHelper.show_error("Маршрут изменился; откройте список заново")
+                    return
+                peer = choices[index][0]
+                if personal:
+                    self._save_route(owner, source, peer)
+                else:
+                    self._save_route(owner, peer, target)
+            self._selection_dialog(view, "Получатель" if personal else "Источник",
+                                   [c[1] for c in choices], choose)
+        except Exception as exc:
+            BulletinHelper.show_error("Ошибка списка чатов: " + type(exc).__name__)
+
+    def _status_row(self):
+        enabled = bool(self.get_setting("enabled", False))
+        status = getattr(self, "_status", "")
+        error = ("остановлена" in status or status.startswith(
+            ("Ошибка", "Нет доступа", "Сначала ", "Введите текст", "Такой маршрут", "Маршруты не должны")))
+        if error:
+            return Text(text="Остановлено", subtext=status, red=True)
+        if enabled:
+            if not getattr(self, "_observed", []):
+                return Text(text="Запуск", subtext="Подключение к событиям")
+            detail = status if status.startswith(("Переслано:", "Отправлено уведомление")) else "Ожидаю сообщения"
+            return Text(text="Включено", subtext=detail, accent=True)
+        detail = status if status and status not in ("Выключено", "Запуск", "Ожидает настройки") else None
+        return Text(text="Выключено", subtext=detail)
+
+    def create_settings(self):
+        if not self._active:
+            return [Text(text="Маршрут удалён")]
+        owner, source, target = self._route()
+        owner_label = str(owner) if owner else "Не выбран"
+        source_label = str(source) if source else "Не выбран"
+        target_label = str(target) if target else "Не выбран"
+        try:
+            for slot, uid, label in self._account_choices():
+                if uid == owner:
+                    owner_label = label
+                    mc = MessagesController.getInstance(slot)
+                    if source:
+                        source_label = self._peer_label(mc, source)
+                    if target:
+                        target_label = self._peer_label(mc, target)
+                    break
+        except Exception:
+            pass
+        return [
+            Header(text="Маршрут пересылки"),
+            Text(text="Аккаунт-отправитель", subtext=owner_label, on_click=self._pick_account),
+            Text(text="Источник", subtext=source_label, on_click=lambda view: self._pick_peer(view, False)),
+            Text(text="Получатель", subtext=target_label, on_click=lambda view: self._pick_peer(view, True)),
+            Header(text="Что отправлять"),
+            Selector(key=self._key("delivery_mode"), text="Режим отправки", default=0,
+                     items=["Исходное сообщение", "Свой текст"], on_change=self._on_mode),
+            *([Input(key=self._key("custom_text"), text="Текст сообщения", default="Новое сообщение",
+                      on_change=self._on_custom_text)] if self._mode() == 1 else []),
+            Switch(key=self._key("enabled"), text="Включить пересылку", default=False,
+                   subtext="Только новые входящие. История не загружается.", on_change=self._on_enabled),
+            Header(text="Состояние"),
+            self._status_row(),
+            Text(text="Удалить маршрут", red=True, on_click=self._confirm_delete)
+        ]
+
+    def _confirm_delete(self, view):
+        if not self._active:
+            return
+        try:
+            from ui.alert import AlertDialogBuilder
+            builder = AlertDialogBuilder(view.getContext())
+            builder.set_title("Удалить маршрут?")
+            builder.set_message("Остановится только этот маршрут. Остальные продолжат работу.")
+            builder.set_negative_button("Отмена", None)
+            builder.set_positive_button("Удалить", lambda dialog, which: self.plugin._remove_route(self.route_id))
+            builder.show()
+        except Exception as exc:
+            BulletinHelper.show_error("Ошибка удаления: " + type(exc).__name__)
+
+    def summary(self):
+        owner, source, target = self._route()
+        if not owner or not source or not target:
+            return "Не настроен"
+        try:
+            slot = self._account_slot(owner)
+            if slot is not None:
+                mc = MessagesController.getInstance(slot)
+                return self._peer_label(mc, source).rsplit(" · ", 1)[0] + " → " + self._peer_label(mc, target).rsplit(" · ", 1)[0]
+        except Exception:
+            pass
+        return str(source) + " → " + str(target)
+
+    def _pause(self, reason):
+        self._reset_queue()
+        self._status = reason + " — пересылка остановлена"
+        self.set_setting("enabled", False, reload_settings=True)
+        log("AutoForward: " + self._status)
+
+    def _allowed_message(self, mo, source, owner):
+        if mo.isOut() or int(mo.getId()) <= 0 or int(mo.getDialogId()) != source:
+            return False
+        m = mo.messageOwner
+        if m is None or isinstance(m, TLRPC.TL_messageService):
+            return False
+        if int(m.date) < self._armed_since or bool(getattr(m, "noforwards", False)):
+            return False
+        if mo.isSecretMedia() or bool(getattr(m, "ttl_period", 0)):
+            return False
+        sender = getattr(m, "from_id", None)
+        sender_id = int(getattr(sender, "user_id", 0)) if sender is not None else 0
+        if sender_id == owner or sender_id in SERVICE_IDS:
+            return False
+        text = str(getattr(m, "message", "") or "")
+        if CODE_WORDS.search(text):
+            return False
+        return True
+
+    def receive(self, account, args):
+        # NotificationCenter delivers already decoded new messages, including
+        # short MTProto updates, on the Android UI thread.
+        if not self._active or not self.get_setting("enabled", False):
+            return
+        try:
+            owner, source, target = self._route()
+            account = number(account)
+            if not self._valid_route((owner, source, target)) or self._owner(account) != owner:
+                return
+            if len(args) < 3 or number(args[0]) != source or truth(args[2]):
+                return
+            messages = args[1]
+            for i in range(messages.size()):
+                mo = messages.get(i)
+                if not self._allowed_message(mo, source, owner):
+                    continue
+                mid = int(mo.getId())
+                if mid in self._seen:
+                    continue
+                if len(self._pending) >= 100:
+                    self._pause("Слишком большой поток сообщений")
+                    return
+                self._seen[mid] = True
+                if len(self._seen) > 2048:
+                    self._seen.popitem(last=False)
+                self._pending.append((account, mid))
+            self._schedule_flush()
+        except Exception as exc:
+            self._pause("Ошибка обработки событий: " + type(exc).__name__)
+
+    def _schedule_flush(self):
+        if not self._active or self._scheduled or self._inflight or not self._pending:
+            return
+        epoch = self._epoch
+        self._scheduled = True
+        run_on_ui_thread(lambda: self._flush(epoch), 1500)
+
+    def _flush(self, epoch):
+        if epoch != self._epoch or not self._active:
+            return
+        self._scheduled = False
+        if not self.get_setting("enabled", False) or self._inflight or not self._pending:
+            return
+        owner, source, target = self._route()
+        account = self._pending[0][0]
+        if not self._valid_route((owner, source, target)) or self._owner(account) != owner:
+            self._pause("Аккаунт или маршрут изменились")
+            return
+        try:
+            mc = MessagesController.getInstance(account)
+            user = mc.getUser(Long(target))
+            if user is None or bool(user.bot):
+                self._pause("Получатель недоступен")
+                return
+            if source < 0:
+                chat = mc.getChat(Long(-source))
+                if chat is None:
+                    self._pause("Источник недоступен")
+                    return
+                if bool(getattr(chat, "noforwards", False)):
+                    self._pause("В источнике запрещена пересылка")
+                    return
+            elif mc.getUser(Long(source)) is None:
+                self._pause("Источник недоступен")
+                return
+            custom = self._mode() == 1
+            ids = []
+            if custom:
+                if not self._valid_custom_text():
+                    self._pause("Введите текст (до 4096 символов)")
+                    return
+                slot, mid = self._pending.popleft()
+                if slot != account:
+                    self._pause("Смешаны аккаунты")
+                    return
+                ids.append(mid)
+                request = TLRPC.TL_messages_sendMessage()
+                request.peer = mc.getInputPeer(target)
+                request.message = self._custom_text()
+                request.no_webpage = True
+                # Unique stable ID for each new eligible source message, not for every retry.
+                request.random_id = stable_random(owner, source, target, mid)
+            else:
+                request = TLRPC.TL_messages_forwardMessages()
+                request.from_peer = mc.getInputPeer(source)
+                request.to_peer = mc.getInputPeer(target)
+                while self._pending and len(ids) < 20:
+                    slot, mid = self._pending.popleft()
+                    if slot != account:
+                        self._pause("Смешаны аккаунты")
+                        return
+                    ids.append(mid)
+                    request.id.add(Integer(mid))
+                    request.random_id.add(Long(stable_random(owner, source, target, mid)))
+            # Only the explicitly configured private destination, no reupload or restriction bypass.
+            self._inflight = True
+            def completed(response, error):
+                def finalize():
+                    if epoch != self._epoch or not self._active:
+                        return
+                    self._inflight = False
+                    if error is not None or response is None:
+                        # Stop on RPC limits/errors; do not retry automatically.
+                        err = str(getattr(error, "text", "NO_RESPONSE")) if error is not None else "NO_RESPONSE"
+                        err = re.sub(r"[^A-Z0-9_]", "", err.upper())[:80]
+                        self._pause("Telegram: " + (err or "ERROR"))
+                        return
+                    try:
+                        mc.processUpdates(response, False)
+                    except Exception:
+                        # The server already accepted the forward. Never resend.
+                        log("AutoForward: ответ принят, локальное обновление не обработано.")
+                    self._status = ("Отправлено уведомление" if custom else "Переслано: " + str(len(ids))) + "; " + time.strftime("%H:%M:%S")
+                    self._schedule_flush()
+                run_on_ui_thread(finalize)
+            ConnectionsManager.getInstance(account).sendRequest(request, _RequestCallback(completed))
+        except Exception as exc:
+            self._pause("Ошибка пересылки: " + type(exc).__name__)
+
+
+class LocalChatForward(BasePlugin):
+    MAX_ROUTES = 12
+
+    def _route_ids(self):
+        try:
+            raw = self.get_setting("route_ids", None)
+            if raw is None:
+                return ["legacy"]
+            ids = json.loads(raw)
+            if not isinstance(ids, list):
+                return []
+            return list(dict.fromkeys(str(r) for r in ids
+                            if re.fullmatch(r"legacy|[a-f0-9]{12}", str(r))))[:self.MAX_ROUTES]
+        except Exception:
+            return []
+
+    def on_plugin_load(self):
+        self._active = True
+        self._observed = []
+        self._workers = {rid: _RouteWorker(self, rid) for rid in self._route_ids()}
+        self._observer = None
+        try:
+            self._observer = _IncomingObserver(self)
+            run_on_ui_thread(self._register_observers)
+        except Exception as exc:
+            self._pause_all("Ошибка запуска наблюдателя: " + type(exc).__name__)
+
+    def _pause_all(self, reason):
+        for worker in list(self._workers.values()):
+            worker._pause(reason)
+
+    def _register_observers(self):
+        if not self._active:
+            return
+        try:
+            for slot in range(int(UserConfig.MAX_ACCOUNT_COUNT)):
+                center = NotificationCenter.getInstance(slot)
+                center.addObserver(self._observer, NotificationCenter.didReceiveNewMessages)
+                self._observed.append(center)
+        except Exception as exc:
+            self._pause_all("Не удалось подключиться к событиям: " + type(exc).__name__)
+            return
+        for worker in self._workers.values():
+            if worker.get_setting("enabled", False):
+                conflict = self._conflict(worker.route_id, worker._route())
+                if conflict:
+                    worker._pause(conflict)
+                    continue
+            worker._status = "Включено; ожидаю новые входящие" if worker.get_setting("enabled", False) else "Выключено"
+
+    def receive(self, account, args):
+        if not self._active:
+            return
+        for worker in list(self._workers.values()):
+            worker.receive(account, args)
+
+    def on_plugin_unload(self):
+        self._active = False
+        for worker in list(self._workers.values()):
+            worker.close()
+        centers, observer = list(self._observed), self._observer
+        self._observed.clear()
+        def unregister():
+            for center in centers:
+                try:
+                    center.removeObserver(observer, NotificationCenter.didReceiveNewMessages)
+                except Exception:
+                    pass
+        run_on_ui_thread(unregister)
+
+    def _conflict(self, route_id, route):
+        owner, source, target = route
+        for worker in self._workers.values():
+            if worker.route_id == route_id or not worker.get_setting("enabled", False):
+                continue
+            other_owner, other_source, other_target = worker._route()
+            if worker._route() == route:
+                return "Такой маршрут уже включён"
+            # A send from owner to target becomes incoming in target's chat with owner.
+            # Disallow automatic chaining between configured routes, including reciprocal loops.
+            if (target == other_owner and owner == other_source) or (other_target == owner and other_owner == source):
+                return "Маршруты не должны запускать друг друга"
+        return ""
+
+    def _persist_ids(self):
+        self.set_setting("route_ids", json.dumps(list(self._workers)), reload_settings=True)
+
+    def _add_route(self, view):
+        if not self._active:
+            return
+        if len(self._workers) >= self.MAX_ROUTES:
+            BulletinHelper.show_error("Можно создать до 12 маршрутов")
+            return
+        route_id = uuid.uuid4().hex[:12]
+        worker = _RouteWorker(self, route_id)
+        worker.set_setting("enabled", False)
+        self._workers[route_id] = worker
+        self._persist_ids()
+        BulletinHelper.show_info("Маршрут добавлен. Откройте его для настройки.")
+
+    def _remove_route(self, route_id):
+        worker = self._workers.get(route_id)
+        if worker is None:
+            return
+        worker.close()
+        worker.set_setting("enabled", False)
+        self._workers.pop(route_id, None)
+        self._persist_ids()
+        BulletinHelper.show_info("Маршрут удалён. Вернитесь к списку.")
+
+    def create_settings(self):
+        settings = [Header(text="Маршруты пересылки")]
+        for index, worker in enumerate(getattr(self, "_workers", {}).values(), 1):
+            enabled = bool(worker.get_setting("enabled", False)) and bool(self._observed)
+            settings.append(Text(text=("● " if enabled else "○ ") + "Маршрут " + str(index),
+                                 subtext=worker.summary(), accent=enabled,
+                                 create_sub_fragment=worker.create_settings))
+        settings.append(Text(text="+ Добавить маршрут", accent=True, on_click=self._add_route))
+        return settings
