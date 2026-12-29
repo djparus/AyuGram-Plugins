@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "AyuGram Plugins",
+  "plugins": [
+    {
+      "id": "local_chat_forward",
+      "name": "Автопересылка",
+      "description": "Несколько независимых маршрутов новых входящих сообщений. Локально, без внешних сервисов.",
+      "author": "Denis / ChatGPT",
+      "version": "0.2.0",
+      "app_version": ">=13.1.1",
+      "sdk_version": ">=1.4.0",
+      "category": [
+        "chats",
+        "tools"
+      ],
+      "file": "local_chat_forward.plugin",
+      "sha256": "c13d5f95464819611ba1c89c0c7d1a447a41e52b98bd7ebe2cdb2dd5dcd16fa3",
+      "size": 30100,
+      "updated_at": "2026-12-29T13:18:23Z"
+    }
+  ]
+}
